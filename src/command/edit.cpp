@@ -47,6 +47,7 @@
 #include "../libresrc/libresrc.h"
 #include "../options.h"
 #include "../project.h"
+#include "../secondary_subs.h"
 #include "../selection_controller.h"
 #include "../subs_controller.h"
 #include "../subs_edit_box.h"
@@ -3546,22 +3547,41 @@ struct edit_redo final : public Command {
 	STR_HELP("Redo last undone action")
 	CMD_TYPE(COMMAND_VALIDATE | COMMAND_DYNAMIC_NAME)
 
+	static bool secondary_editor_active(const agi::Context *c) {
+		return c->subsEditBox && c->subsEditBox->SecondaryEditorHasFocus();
+	}
+
 	wxString StrMenu(const agi::Context *c) const override {
+		if (secondary_editor_active(c)) {
+			bool can = c->secondarySubs && c->secondarySubs->CanRedo();
+			return can ? _("&Redo") : _("Nothing to &redo");
+		}
 		return c->subsController->IsRedoStackEmpty() ?
 			_("Nothing to &redo") :
 			fmt_tl("&Redo %s", c->subsController->GetRedoDescription());
 	}
 	wxString StrDisplay(const agi::Context *c) const override {
+		if (secondary_editor_active(c)) {
+			bool can = c->secondarySubs && c->secondarySubs->CanRedo();
+			return can ? _("Redo") : _("Nothing to redo");
+		}
 		return c->subsController->IsRedoStackEmpty() ?
 			_("Nothing to redo") :
 			fmt_tl("Redo %s", c->subsController->GetRedoDescription());
 	}
 
 	bool Validate(const agi::Context *c) override {
+		if (secondary_editor_active(c))
+			return c->secondarySubs && c->secondarySubs->CanRedo();
 		return !c->subsController->IsRedoStackEmpty();
 	}
 
 	void operator()(agi::Context *c) override {
+		if (secondary_editor_active(c)) {
+			if (c->secondarySubs)
+				c->secondarySubs->Redo();
+			return;
+		}
 		c->subsController->Redo();
 	}
 };
@@ -3572,22 +3592,41 @@ struct edit_undo final : public Command {
 	STR_HELP("Undo last action")
 	CMD_TYPE(COMMAND_VALIDATE | COMMAND_DYNAMIC_NAME)
 
+	static bool secondary_editor_active(const agi::Context *c) {
+		return c->subsEditBox && c->subsEditBox->SecondaryEditorHasFocus();
+	}
+
 	wxString StrMenu(const agi::Context *c) const override {
+		if (secondary_editor_active(c)) {
+			bool can = c->secondarySubs && c->secondarySubs->CanUndo();
+			return can ? _("&Undo") : _("Nothing to &undo");
+		}
 		return c->subsController->IsUndoStackEmpty() ?
 			_("Nothing to &undo") :
 			fmt_tl("&Undo %s", c->subsController->GetUndoDescription());
 	}
 	wxString StrDisplay(const agi::Context *c) const override {
+		if (secondary_editor_active(c)) {
+			bool can = c->secondarySubs && c->secondarySubs->CanUndo();
+			return can ? _("Undo") : _("Nothing to undo");
+		}
 		return c->subsController->IsUndoStackEmpty() ?
 			_("Nothing to undo") :
 			fmt_tl("Undo %s", c->subsController->GetUndoDescription());
 	}
 
 	bool Validate(const agi::Context *c) override {
+		if (secondary_editor_active(c))
+			return c->secondarySubs && c->secondarySubs->CanUndo();
 		return !c->subsController->IsUndoStackEmpty();
 	}
 
 	void operator()(agi::Context *c) override {
+		if (secondary_editor_active(c)) {
+			if (c->secondarySubs)
+				c->secondarySubs->Undo();
+			return;
+		}
 		c->subsController->Undo();
 	}
 };

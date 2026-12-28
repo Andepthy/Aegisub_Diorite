@@ -93,6 +93,7 @@ BaseGrid::BaseGrid(wxWindow* parent, agi::Context *context)
 	connections = agi::signal::make_vector({
 		context->ass->AddCommitListener(&BaseGrid::OnSubtitlesCommit, this),
 		context->secondarySubs->AddChangeListener([this] { Refresh(false); }),
+		context->secondarySubs->AddRowsChangedListener(&BaseGrid::OnSecondaryRowsChanged, this),
 
 		context->selectionController->AddActiveLineListener(&BaseGrid::OnActiveLineChanged, this),
 		context->selectionController->AddSelectionListener([&]{ Refresh(false); }),
@@ -211,27 +212,94 @@ void BaseGrid::UpdateMaps() {
 	for (auto& curdiag : context->ass->Events)
 		index_line_map.push_back(&curdiag);
 
-	for (AssDialogue *curdiag = &*context->ass->Events.begin(); curdiag != nullptr; curdiag = curdiag->Fold.getNextVisible())
-		vis_index_line_map.push_back(&*curdiag);
+	if (!context->ass->Events.empty()) {
+		for (AssDialogue *curdiag = &*context->ass->Events.begin(); curdiag != nullptr; curdiag = curdiag->Fold.getNextVisible())
+			vis_index_line_map.push_back(&*curdiag);
+	}
 
+	RebuildViewRows();
+	if (AssDialogue *active = context->selectionController->GetActiveLine()) {
+		int view_row = MainRowToView(active->Row);
+		if (view_row >= 0)
+			extendRow = view_row;
+	}
 	SetColumnWidths();
 	AdjustScrollbar();
 	Refresh(false);
 }
 
+void BaseGrid::OnSecondaryRowsChanged() {
+	UpdateMaps();
+}
+
+void BaseGrid::RebuildViewRows() {
+	view_rows.clear();
+	main_row_to_view.assign(index_line_map.size(), -1);
+
+	const bool has_secondary = context->secondarySubs && context->secondarySubs->IsLoaded();
+	if (!has_secondary) {
+		for (AssDialogue *line : vis_index_line_map) {
+			if (line->Row >= 0 && static_cast<size_t>(line->Row) < main_row_to_view.size())
+				main_row_to_view[line->Row] = static_cast<int>(view_rows.size());
+			view_rows.push_back(GridRow{ line, nullptr });
+		}
+		return;
+	}
+
+	std::vector<char> main_visible(main_row_to_view.size(), 0);
+	for (AssDialogue *line : vis_index_line_map) {
+		if (line->Row >= 0 && static_cast<size_t>(line->Row) < main_visible.size())
+			main_visible[line->Row] = 1;
+	}
+
+	bool have_anchor = false;
+	bool anchor_visible = true;
+	for (auto const& aligned : context->secondarySubs->Alignment()) {
+		if (aligned.main_line) {
+			int row = aligned.main_line->Row;
+			bool visible = row >= 0 && static_cast<size_t>(row) < main_visible.size() && main_visible[row];
+			have_anchor = true;
+			anchor_visible = visible;
+			if (!visible)
+				continue;
+			main_row_to_view[row] = static_cast<int>(view_rows.size());
+			view_rows.push_back(GridRow{ aligned.main_line, aligned.secondary_line });
+		}
+		else if (aligned.secondary_line) {
+			// Secondary-only rows follow their preceding main row; leading ones
+			// are shown as long as the main grid has any visible row.
+			bool include = have_anchor ? anchor_visible : !vis_index_line_map.empty();
+			if (include)
+				view_rows.push_back(GridRow{ nullptr, aligned.secondary_line });
+		}
+	}
+}
+
 void BaseGrid::OnActiveLineChanged(AssDialogue *new_active) {
+	if (context->secondarySubs && context->secondarySubs->FocusedExtra())
+		context->secondarySubs->SetFocusedExtra(nullptr);
 	if (new_active) {
-		if (new_active->Row != active_row)
-			MakeRowVisible(new_active->Row);
-		extendRow = active_row = new_active->Row;
+		int view_row = MainRowToView(new_active->Row);
+		if (new_active->Row != active_row && view_row >= 0)
+			MakeVisRowVisible(view_row);
+		extendRow = view_row;
+		active_row = new_active->Row;
 		Refresh(false);
 	}
 	else
 		active_row = -1;
 }
 
+int BaseGrid::MainRowToView(int main_row) const {
+	if (main_row < 0 || static_cast<size_t>(main_row) >= main_row_to_view.size())
+		return -1;
+	return main_row_to_view[main_row];
+}
+
 void BaseGrid::MakeRowVisible(int row) {
-	MakeVisRowVisible(GetDialogue(row)->Fold.getVisibleRow());
+	int view_row = MainRowToView(row);
+	if (view_row >= 0)
+		MakeVisRowVisible(view_row);
 }
 
 void BaseGrid::MakeVisRowVisible(int row) {
@@ -244,9 +312,13 @@ void BaseGrid::MakeVisRowVisible(int row) {
 }
 
 void BaseGrid::SelectRow(int row, bool addToSelected, bool select) {
-	if (row < 0 || (size_t)row >= vis_index_line_map.size()) return;
+	if (row < 0 || static_cast<size_t>(row) >= view_rows.size()) return;
 
-	AssDialogue *line = vis_index_line_map[row];
+	AssDialogue *line = view_rows[row].main;
+	if (!line) return;
+
+	if (context->secondarySubs)
+		context->secondarySubs->SetFocusedExtra(nullptr);
 
 	if (!addToSelected) {
 		context->selectionController->SetSelectedSet(Selection{line});
@@ -270,7 +342,8 @@ void BaseGrid::OnSeek() {
 
 	auto it = begin(visible_rows);
 	for (int i : boost::irange(yPos, yPos + lines)) {
-		if (IsDisplayed(vis_index_line_map[i])) {
+		AssDialogue *main_line = view_rows[i].main;
+		if (main_line && IsDisplayed(main_line)) {
 			if (it == end(visible_rows) || *it != i) {
 				Refresh(false);
 				return;
@@ -329,12 +402,13 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 		any_left = any_right = false;
 		int x = 0;
 		for (size_t i : agi::util::range(columns.size())) {
-			if (x < pane_w) {
+			int width = columns[i]->Width();
+			if (width && x < pane_w) {
 				paint_left[i] = true;
 				paint_right[i] = true;
 				any_left = any_right = true;
 			}
-			x += columns[i]->Width();
+			x += width;
 		}
 	}
 
@@ -375,6 +449,7 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 
 	const auto active_line = context->selectionController->GetActiveLine();
 	auto const& selection = context->selectionController->GetSelectedSet();
+	AssDialogue *focused_extra = context->secondarySubs ? context->secondarySubs->FocusedExtra() : nullptr;
 	const int drawPerScreen = h / lineHeight + 1;
 	const int nDraw = mid(0, drawPerScreen, GetVisRows() - yPos);
 
@@ -406,32 +481,41 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 
 		// Paint the rows
 		for (int i : agi::util::range(nDraw)) {
-			AssDialogue *curDiag = vis_index_line_map[i + yPos];
-			AssDialogue *secDiag = nullptr;
+			if (i + yPos >= static_cast<int>(view_rows.size()))
+				break;
+			const GridRow& view_row = view_rows[i + yPos];
+			AssDialogue *curDiag = view_row.main;
+			AssDialogue *secDiag = view_row.secondary;
 			wxBrush color = row_colors.Default;
 
-			bool inSel = !!selection.count(curDiag);
+			bool inSel = curDiag && !!selection.count(curDiag);
+			bool extra_selected = secDiag && focused_extra == secDiag;
 			if (!secondary_pane) {
-				if (inSel && curDiag->Comment)
-					color = row_colors.SelectedComment;
-				else if (inSel)
-					color = row_colors.Selection;
-				else if (curDiag->Comment)
-					color = row_colors.Comment;
-
-				if (OPT_GET("Subtitle/Grid/Highlight Subtitles in Frame")->GetBool() && IsDisplayed(curDiag)) {
-					if (color == row_colors.Default)
-						color = row_colors.Visible;
-					visible_rows.push_back(i + yPos);
+				if (!curDiag) {
+					if (extra_selected && focused_extra)
+						color = row_colors.Selection;
 				}
+				else {
+					if (inSel && curDiag->Comment)
+						color = row_colors.SelectedComment;
+					else if (inSel)
+						color = row_colors.Selection;
+					else if (curDiag->Comment)
+						color = row_colors.Comment;
 
-				if (curDiag->Fold.hasFold() && !inSel)
-					color = curDiag->Fold.isFolded() ? row_colors.FoldClosed : row_colors.FoldOpen;
+					if (OPT_GET("Subtitle/Grid/Highlight Subtitles in Frame")->GetBool() && IsDisplayed(curDiag)) {
+						if (color == row_colors.Default)
+							color = row_colors.Visible;
+						visible_rows.push_back(i + yPos);
+					}
+
+					if (curDiag->Fold.hasFold() && !inSel)
+						color = curDiag->Fold.isFolded() ? row_colors.FoldClosed : row_colors.FoldOpen;
+				}
 			}
 			else {
-				secDiag = context->secondarySubs->MatchedForRow(curDiag->Row);
 				if (secDiag) {
-					if (inSel)
+					if (extra_selected || inSel)
 						color = row_colors.Selection;
 					else if (secDiag->Comment)
 						color = row_colors.Comment;
@@ -447,7 +531,10 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 			}
 
 			if (!secondary_pane) {
-				if (active_line != curDiag && curDiag->CollidesWith(active_line))
+				if (!curDiag) {
+					dc.SetTextForeground(text_standard);
+				}
+				else if (active_line != curDiag && curDiag->CollidesWith(active_line))
 					dc.SetTextForeground(text_collision);
 				else if (inSel)
 					dc.SetTextForeground(text_selection);
@@ -455,7 +542,7 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 					dc.SetTextForeground(text_standard);
 			}
 			else {
-				if (inSel)
+				if (extra_selected || inSel)
 					dc.SetTextForeground(text_selection);
 				else
 					dc.SetTextForeground(text_standard);
@@ -466,8 +553,10 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 			int y = (i + 1) * lineHeight;
 			for (size_t j : agi::util::range(columns.size())) {
 				if (paint_columns[j]) {
-					if (!secondary_pane)
-						columns[j]->Paint(dc, origin + x, y, curDiag, context);
+					if (!secondary_pane) {
+						if (curDiag)
+							columns[j]->Paint(dc, origin + x, y, curDiag, context);
+					}
 					else if (secDiag)
 						columns[j]->Paint(dc, origin + x, y, secDiag, context);
 				}
@@ -495,7 +584,7 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 		}
 
 		if (active_line) {
-			int active_vis_row = active_line->Fold.getVisibleRow();
+			int active_vis_row = MainRowToView(active_line->Row);
 			if (active_vis_row >= yPos && active_vis_row < yPos + nDraw) {
 				dc.SetPen(wxPen(to_wx(OPT_GET("Colour/Subtitle Grid/Active Border")->GetColor())));
 				dc.SetBrush(*wxTRANSPARENT_BRUSH);
@@ -535,8 +624,19 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 	int row = event.GetY() / lineHeight + yPos - 1;
 	if (holding && !click)
 		row = mid(0, row, GetVisRows()-1);
-	AssDialogue *dlg = GetVisDialogue(row);
-	if (!dlg) row = 0;
+	AssDialogue *dlg = nullptr;
+	AssDialogue *sec_only = nullptr;
+	if (row >= 0 && row < GetVisRows()) {
+		GridRow const& view_row = view_rows[row];
+		dlg = view_row.main;
+		if (!view_row.main)
+			sec_only = view_row.secondary;
+	}
+	if (!dlg && !sec_only) {
+		row = 0;
+		if (!view_rows.empty())
+			dlg = view_rows[0].main;
+	}
 
 	// Find the column the mouse is over
 	const bool show_secondary = context->secondarySubs && context->secondarySubs->IsLoaded();
@@ -571,13 +671,13 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 		else {
 			// Only scroll if the mouse has moved to a different row to avoid
 			// scrolling on sloppy clicks
-			if (VisRowToRow(row) != extendRow) {
+			if (row != extendRow) {
 				if (row <= yPos)
 					ScrollTo(yPos - 3);
 				// When dragging down we give a 3 row margin to make it easier
 				// to see what's going on, but we don't want to scroll down if
 				// the user clicks on the bottom row and drags up
-				else if (row > yPos + h / lineHeight - (VisRowToRow(row) > extendRow ? 3 : 1))
+				else if (row > yPos + h / lineHeight - (row > extendRow ? 3 : 1))
 					ScrollTo(yPos + 3);
 			}
 		}
@@ -591,6 +691,16 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 		return;
 	}
 
+	// Clicking a secondary-only gap row selects that secondary line for editing
+	if ((click || dclick) && sec_only && !holding && !shift && !ctrl && !alt) {
+		if (context->secondarySubs)
+			context->secondarySubs->SetFocusedExtra(sec_only);
+		if (dclick) {
+			context->videoController->JumpToTime(sec_only->Start);
+		}
+		return;
+	}
+
 	if ((click || holding || dclick) && dlg) {
 		int old_extend = extendRow;
 
@@ -598,9 +708,13 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 		// but we don't want to scroll until the mouse moves or the button is
 		// released, to avoid selecting multiple lines on a click
 		int old_y_pos = yPos;
+		if (click || dclick) {
+			if (context->secondarySubs)
+				context->secondarySubs->SetFocusedExtra(nullptr);
+		}
 		context->selectionController->SetActiveLine(dlg);
 		ScrollTo(old_y_pos);
-		extendRow = VisRowToRow(row);
+		extendRow = row;
 
 		auto const& selection = context->selectionController->GetSelectedSet();
 
@@ -629,17 +743,22 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 		// Block select
 		if ((click && shift && !alt) || holding) {
 			extendRow = old_extend;
-			int i1 = VisRowToRow(row);
+			int i1 = row;
 			int i2 = extendRow;
-
+			if (i2 < 0)
+				i2 = i1;
 			if (i1 > i2)
 				std::swap(i1, i2);
+			i1 = std::max(i1, 0);
+			i2 = std::min(i2, GetVisRows() - 1);
 
 			// Toggle each
 			Selection newsel;
 			if (ctrl) newsel = selection;
-			for (int i = i1; i <= i2; i++)
-				newsel.insert(GetDialogue(i));
+			for (int i = i1; i <= i2; i++) {
+				if (view_rows[i].main)
+					newsel.insert(view_rows[i].main);
+			}
 			context->selectionController->SetSelectedSet(std::move(newsel));
 			return;
 		}
@@ -742,13 +861,14 @@ AssDialogue *BaseGrid::GetDialogue(int n) const {
 }
 
 AssDialogue *BaseGrid::GetVisDialogue(int n) const {
-	if (static_cast<size_t>(n) >= vis_index_line_map.size()) return nullptr;
-	return vis_index_line_map[n];
+	if (n < 0 || static_cast<size_t>(n) >= view_rows.size()) return nullptr;
+	return view_rows[n].main;
 }
 
 int BaseGrid::VisRowToRow(int n) const {
-	AssDialogue *d = GetVisDialogue(n);
-	return d != nullptr ? d->Row : GetRows() - 1;
+	if (n < 0 || static_cast<size_t>(n) >= view_rows.size()) return -1;
+	AssDialogue *d = view_rows[n].main;
+	return d != nullptr ? d->Row : -1;
 }
 
 bool BaseGrid::IsDisplayed(const AssDialogue *line) const {
@@ -812,8 +932,39 @@ void BaseGrid::OnKeyDown(wxKeyEvent &event) {
 
 	auto active_line = context->selectionController->GetActiveLine();
 	int old_extend = extendRow;
-	int next = mid(0, (active_line ? active_line->Fold.getVisibleRow() : 0) + dir * step, GetVisRows() - 1);
-	context->selectionController->SetActiveLine(GetVisDialogue(next));
+	int cur = active_line ? MainRowToView(active_line->Row) : -1;
+	if (cur < 0) {
+		cur = 0;
+		while (cur < GetVisRows() && !view_rows[cur].main)
+			++cur;
+	}
+	if (cur >= GetVisRows()) {
+		event.Skip();
+		return;
+	}
+
+	// Keyboard navigation moves between main lines, skipping secondary-only
+	// gap rows.
+	int next = cur;
+	int remaining = step;
+	while (remaining > 0) {
+		int cand = next + dir;
+		if (cand < 0 || cand >= GetVisRows())
+			break;
+		next = cand;
+		if (view_rows[cand].main)
+			--remaining;
+	}
+	while (next != cur && (next < 0 || next >= GetVisRows() || !view_rows[next].main))
+		next -= dir;
+	if (next < 0 || next >= GetVisRows() || !view_rows[next].main) {
+		event.Skip();
+		return;
+	}
+
+	if (context->secondarySubs)
+		context->secondarySubs->SetFocusedExtra(nullptr);
+	context->selectionController->SetActiveLine(view_rows[next].main);
 
 	// Move selection
 	if (!ctrl && !shift && !alt) {
@@ -827,17 +978,21 @@ void BaseGrid::OnKeyDown(wxKeyEvent &event) {
 
 	// Shift-selection
 	if (shift && !ctrl && !alt) {
-		extendRow = old_extend;
+		extendRow = old_extend >= 0 ? old_extend : next;
 		// Set range
-		int begin = VisRowToRow(next);
+		int begin = next;
 		int end = extendRow;
 		if (end < begin)
 			std::swap(begin, end);
+		begin = std::max(begin, 0);
+		end = std::min(end, GetVisRows() - 1);
 
 		// Select range
 		Selection newsel;
-		for (int i = begin; i <= end; i++)
-			newsel.insert(GetDialogue(i));
+		for (int i = begin; i <= end; i++) {
+			if (view_rows[i].main)
+				newsel.insert(view_rows[i].main);
+		}
 
 		context->selectionController->SetSelectedSet(std::move(newsel));
 

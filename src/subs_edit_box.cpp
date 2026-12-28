@@ -412,6 +412,11 @@ SubsEditBox::SubsEditBox(wxWindow *parent, agi::Context *context)
 	secondary_sub_sizer->Add(secondary_sub_label, wxSizerFlags().Expand().Border(wxBOTTOM, 2));
 	secondary_sub_sizer->Add(secondary_sub_edit, wxSizerFlags(1).Expand());
 	secondary_sub_edit->Bind(wxEVT_TEXT, &SubsEditBox::OnSecondaryText, this);
+	secondary_sub_edit->Bind(wxEVT_KILL_FOCUS, [this](wxFocusEvent &event) {
+		if (c && c->secondarySubs)
+			c->secondarySubs->BreakEditCoalescing();
+		event.Skip();
+	});
 
 	main_sizer->Add(secondary_editor, wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT | wxBOTTOM, 3));
 
@@ -623,6 +628,10 @@ void SubsEditBox::SetTextSelection(int start, int end) {
 void SubsEditBox::FocusTextCtrl() {
 	if (edit_ctrl)
 		edit_ctrl->SetFocus();
+}
+
+bool SubsEditBox::SecondaryEditorHasFocus() const {
+	return secondary_sub_edit && wxWindow::FindFocus() == secondary_sub_edit;
 }
 
 void SubsEditBox::InsertBracketPair(wxString const& left, wxString const& right) {
@@ -1272,6 +1281,8 @@ void SubsEditBox::OnFastButton(wxCommandEvent &) {
 void SubsEditBox::OnActiveLineChanged(AssDialogue *new_line) {
 	if (fast_mode_enabled_ && line)
 		FinalizeFastActiveFromActor(true);
+	if (c && c->secondarySubs)
+		c->secondarySubs->BreakEditCoalescing();
 	wxEventBlocker blocker(this);
 	line = new_line;
 	commit_id = -1;
@@ -1823,8 +1834,16 @@ void SubsEditBox::UpdateSecondarySubEditor() {
 	if (!secondary_sub_edit || !secondary_sub_label || !c || !c->secondarySubs) return;
 
 	AssDialogue *sec = nullptr;
-	if (line && c->secondarySubs->IsLoaded())
-		sec = c->secondarySubs->MatchedForLine(line);
+	bool is_extra = false;
+	if (c->secondarySubs->IsLoaded()) {
+		if (AssDialogue *extra_line = c->secondarySubs->FocusedExtra()) {
+			sec = extra_line;
+			is_extra = true;
+		}
+		else if (line) {
+			sec = c->secondarySubs->MatchedForLine(line);
+		}
+	}
 	AssDialogue *previous_sec = secondary_line;
 	unsigned long long generation = c->secondarySubs->Generation();
 	bool reloaded = secondary_generation != generation;
@@ -1838,17 +1857,22 @@ void SubsEditBox::UpdateSecondarySubEditor() {
 		label += wxString(c->secondarySubs->Filename().filename().wstring());
 		if (c->secondarySubs->IsModified())
 			label += wxS(" *");
-		if (line) {
+		if (line || sec) {
 			if (sec) {
 				label += wxString::Format(wxS("  |  #%d  %s - %s"), sec->Row + 1,
 					to_wx(sec->Start.GetAssFormatted()).c_str(),
 					to_wx(sec->End.GetAssFormatted()).c_str());
-				SecondarySubs::MatchInfo const *info = c->secondarySubs->MatchInfoForLine(line);
-				if (info) {
-					if (info->start_diff_ms == 0 && info->end_diff_ms == 0)
-						label += _("  [exact time]");
-					else
-						label += wxString::Format(_("  [fuzzy: start %+d ms, end %+d ms]"), info->start_diff_ms, info->end_diff_ms);
+				if (is_extra) {
+					label += _("  [unmatched line]");
+				}
+				else {
+					SecondarySubs::MatchInfo const *info = c->secondarySubs->MatchInfoForLine(line);
+					if (info) {
+						if (info->start_diff_ms == 0 && info->end_diff_ms == 0)
+							label += _("  [exact time]");
+						else
+							label += wxString::Format(_("  [fuzzy: start %+d ms, end %+d ms]"), info->start_diff_ms, info->end_diff_ms);
+					}
 				}
 			}
 			else {

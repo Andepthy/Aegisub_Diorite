@@ -86,7 +86,18 @@ class BaseGrid final : public wxWindow {
 	} row_colors;
 
 	std::vector<AssDialogue*> index_line_map;  ///< Row number -> dialogue line
-	std::vector<AssDialogue*> vis_index_line_map;  ///< Visible Row number -> dialogue line
+	std::vector<AssDialogue*> vis_index_line_map;  ///< Visible main row -> dialogue line
+
+	/// One displayed row of the combined main/secondary alignment view.
+	struct GridRow {
+		AssDialogue *main = nullptr;
+		AssDialogue *secondary = nullptr;
+	};
+	std::vector<GridRow> view_rows;
+	/// Main row number -> index in view_rows, or -1 if hidden.
+	std::vector<int> main_row_to_view;
+	void RebuildViewRows();
+	void OnSecondaryRowsChanged();
 
 	/// Connection for video seek event. Stored explicitly so that it can be
 	/// blocked if the relevant option is disabled
@@ -119,20 +130,24 @@ class BaseGrid final : public wxWindow {
 	void SelectRow(int row, bool addToSelected = false, bool select=true);
 
 	int GetRows() const { return index_line_map.size(); }
-	int GetVisRows() const { return vis_index_line_map.size(); }
+	int GetVisRows() const { return view_rows.size(); }
 	void MakeRowVisible(int row);
 	void MakeVisRowVisible(int row);
+	int MainRowToView(int main_row) const;
 
 	/// @brief Get dialogue by index
 	/// @param n Index to look up
 	/// @return Subtitle dialogue line for index, or 0 if invalid index
 	AssDialogue *GetDialogue(int n) const;
 
-	/// @brief Get visible dialogue by the displayed row's index
-	/// @param n Displayed ndex to look up
-	/// @return Visible ubtitle dialogue line for index, or 0 if invalid index
+	/// @brief Get main dialogue for the displayed row's index
+	/// @param n Displayed view row index to look up
+	/// @return Main subtitle dialogue for the row, or nullptr for a
+	/// secondary-only gap row
 	AssDialogue *GetVisDialogue(int n) const;
 
+	/// @brief Get the main row number for a displayed row
+	/// @return Main row number, or -1 for a secondary-only gap row
 	int VisRowToRow(int n) const;
 
 public:

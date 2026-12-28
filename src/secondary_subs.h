@@ -34,6 +34,7 @@
 
 #include <boost/filesystem/path.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <string>
 #include <vector>
@@ -58,7 +59,20 @@ public:
 		int end_diff_ms = 0;
 	};
 
+	/// One row of the combined alignment view. Either side may be nullptr to
+	/// leave a blank row on that side so unmatched lines stay visible.
+	struct AlignedRow {
+		AssDialogue *main_line = nullptr;
+		AssDialogue *secondary_line = nullptr;
+	};
+
 private:
+	struct TextEdit {
+		AssDialogue *line = nullptr;
+		std::string before;
+		std::string after;
+	};
+
 	agi::Context *context;
 	std::unique_ptr<AssFile> file;
 	agi::fs::path filename;
@@ -68,13 +82,29 @@ private:
 
 	/// For each main dialogue row, the matched secondary line.
 	std::vector<MatchInfo> matches;
+	/// Ordered rows of the combined main/secondary alignment, including gap
+	/// rows for unmatched lines on either side.
+	std::vector<AlignedRow> alignment;
+	/// Secondary-only line selected in the grid, if any.
+	AssDialogue *focused_extra = nullptr;
+
+	std::vector<TextEdit> undo_stack;
+	std::vector<TextEdit> redo_stack;
+	std::size_t saved_undo_depth = 0;
+	AssDialogue *coalesce_line = nullptr;
 
 	std::vector<agi::signal::Connection> connections;
+	agi::signal::Signal<> AnnounceRowsChanged;
 	agi::signal::Signal<> AnnounceChange;
 
 	void OnMainCommit(int type);
 	void OnToleranceChanged(agi::OptionValue const& opt);
 	void RebuildAlignment();
+	void UpdateModified() { modified = undo_stack.size() != saved_undo_depth; }
+	void NotifyRowsChanged() {
+		AnnounceRowsChanged();
+		AnnounceChange();
+	}
 
 public:
 	explicit SecondarySubs(agi::Context *context);
@@ -93,6 +123,9 @@ public:
 	/// Incremented whenever a different secondary file is loaded or unloaded.
 	unsigned long long Generation() const { return generation; }
 
+	/// Ordered main/secondary rows including blank cells for unmatched lines.
+	std::vector<AlignedRow> const& Alignment() const { return alignment; }
+
 	/// Get the secondary line matched to a main line, or nullptr.
 	AssDialogue *MatchedForLine(AssDialogue const *main_line) const;
 	/// Get the secondary line matched to a main row, or nullptr.
@@ -102,9 +135,21 @@ public:
 	/// Get detailed match information for a main row, or nullptr.
 	MatchInfo const *MatchInfoForRow(int main_row) const;
 
+	/// Select a secondary-only line in the grid for editing.
+	void SetFocusedExtra(AssDialogue *line);
+	AssDialogue *FocusedExtra() const { return focused_extra; }
+
 	/// Replace the text of a secondary line and mark the file modified.
 	void SetLineText(AssDialogue *line, std::string const& text);
+	/// Start a new undo step on the next text edit.
+	void BreakEditCoalescing() { coalesce_line = nullptr; }
 
+	bool CanUndo() const { return !undo_stack.empty(); }
+	bool CanRedo() const { return !redo_stack.empty(); }
+	void Undo();
+	void Redo();
+
+	DEFINE_SIGNAL_ADDERS(AnnounceRowsChanged, AddRowsChangedListener)
 	DEFINE_SIGNAL_ADDERS(AnnounceChange, AddChangeListener)
 };
 

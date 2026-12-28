@@ -340,4 +340,6 @@ public:
 	bool GetMotionTrackingBlockAtDisplayPosition(int display_pos, std::string& raw_block, bool& expanded);
 	bool ToggleMotionTrackingBlockAtDisplayPosition(int display_pos);
 	bool BetterViewEnabled() const { return better_view_enabled_; }
+	/// Is keyboard focus currently in the secondary subtitle editor?
+	bool SecondaryEditorHasFocus() const;
 };

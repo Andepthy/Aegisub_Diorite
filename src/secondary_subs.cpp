@@ -151,6 +151,12 @@ void SecondarySubs::Load(agi::fs::path const& path, std::string encoding) {
 		line.Row = row++;
 	temp.Filename = path;
 
+	focused_extra = nullptr;
+	undo_stack.clear();
+	redo_stack.clear();
+	saved_undo_depth = 0;
+	coalesce_line = nullptr;
+
 	file->swap(temp);
 	filename = path;
 	loaded = true;
@@ -158,12 +164,18 @@ void SecondarySubs::Load(agi::fs::path const& path, std::string encoding) {
 	++generation;
 
 	RebuildAlignment();
-	AnnounceChange();
+	NotifyRowsChanged();
 }
 
 void SecondarySubs::Close() {
 	if (!loaded)
 		return;
+
+	focused_extra = nullptr;
+	undo_stack.clear();
+	redo_stack.clear();
+	saved_undo_depth = 0;
+	coalesce_line = nullptr;
 
 	AssFile blank;
 	file->swap(blank);
@@ -171,9 +183,10 @@ void SecondarySubs::Close() {
 	loaded = false;
 	modified = false;
 	matches.clear();
+	alignment.clear();
 	++generation;
 
-	AnnounceChange();
+	NotifyRowsChanged();
 }
 
 void SecondarySubs::Save() {
@@ -185,6 +198,8 @@ void SecondarySubs::Save() {
 		throw agi::InvalidInputException("Unknown subtitle format.");
 
 	writer->WriteFile(file.get(), filename, context->project->Timecodes(), "");
+	saved_undo_depth = undo_stack.size();
+	coalesce_line = nullptr;
 	modified = false;
 	AnnounceChange();
 }
@@ -213,14 +228,66 @@ SecondarySubs::MatchInfo const *SecondarySubs::MatchInfoForRow(int main_row) con
 	return info.line ? &info : nullptr;
 }
 
+void SecondarySubs::SetFocusedExtra(AssDialogue *line) {
+	if (!loaded)
+		line = nullptr;
+	if (focused_extra == line)
+		return;
+	focused_extra = line;
+	AnnounceChange();
+}
+
 void SecondarySubs::SetLineText(AssDialogue *line, std::string const& text) {
 	if (!loaded || !line)
 		return;
-	if (line->Text.get() == text)
+	const std::string old_text = line->Text.get();
+	if (old_text == text)
 		return;
 
 	line->Text = boost::flyweight<std::string>(text);
-	modified = true;
+
+	if (coalesce_line == line && !undo_stack.empty()) {
+		undo_stack.back().after = text;
+		if (undo_stack.back().after == undo_stack.back().before) {
+			undo_stack.pop_back();
+			coalesce_line = nullptr;
+		}
+	}
+	else {
+		undo_stack.push_back(TextEdit{ line, old_text, text });
+		coalesce_line = line;
+	}
+
+	redo_stack.clear();
+	UpdateModified();
+	AnnounceChange();
+}
+
+void SecondarySubs::Undo() {
+	if (undo_stack.empty())
+		return;
+
+	TextEdit entry = undo_stack.back();
+	undo_stack.pop_back();
+	if (entry.line)
+		entry.line->Text = boost::flyweight<std::string>(entry.before);
+	redo_stack.push_back(entry);
+	coalesce_line = nullptr;
+	UpdateModified();
+	AnnounceChange();
+}
+
+void SecondarySubs::Redo() {
+	if (redo_stack.empty())
+		return;
+
+	TextEdit entry = redo_stack.back();
+	redo_stack.pop_back();
+	if (entry.line)
+		entry.line->Text = boost::flyweight<std::string>(entry.after);
+	undo_stack.push_back(entry);
+	coalesce_line = nullptr;
+	UpdateModified();
 	AnnounceChange();
 }
 
@@ -232,7 +299,7 @@ void SecondarySubs::OnMainCommit(int type) {
 		return;
 
 	RebuildAlignment();
-	AnnounceChange();
+	NotifyRowsChanged();
 }
 
 void SecondarySubs::OnToleranceChanged(agi::OptionValue const&) {
@@ -240,21 +307,24 @@ void SecondarySubs::OnToleranceChanged(agi::OptionValue const&) {
 		return;
 
 	RebuildAlignment();
-	AnnounceChange();
+	NotifyRowsChanged();
 }
 
 void SecondarySubs::RebuildAlignment() {
 	matches.clear();
+	alignment.clear();
 	if (!loaded)
 		return;
 
 	const size_t total_rows = context->ass->Events.size();
 	matches.assign(total_rows, MatchInfo{});
 
+	std::vector<AssDialogue *> main_all;
 	std::vector<AssDialogue const *> main_lines;
 	std::vector<int> main_rows;
 	int row = 0;
-	for (auto const& line : context->ass->Events) {
+	for (auto& line : context->ass->Events) {
+		main_all.push_back(&line);
 		if (!line.Comment) {
 			main_lines.push_back(&line);
 			main_rows.push_back(row);
@@ -262,109 +332,162 @@ void SecondarySubs::RebuildAlignment() {
 		++row;
 	}
 
+	std::vector<AssDialogue *> sec_all;
 	std::vector<AssDialogue *> sec_lines;
+	std::vector<int> sec_line_rows;
+	row = 0;
 	for (auto& line : file->Events) {
-		if (!line.Comment)
+		sec_all.push_back(&line);
+		if (!line.Comment) {
 			sec_lines.push_back(&line);
+			sec_line_rows.push_back(row);
+		}
+		++row;
 	}
 
 	const size_t n = main_lines.size();
 	const size_t m = sec_lines.size();
-	if (n == 0 || m == 0)
-		return;
+	std::vector<int> matched_sec_row(total_rows, -1);
 
-	int tolerance = OPT_GET("Subtitle/Secondary/Match Tolerance")->GetInt();
-	if (tolerance < 0)
-		tolerance = 0;
+	if (n > 0 && m > 0) {
+		int tolerance = OPT_GET("Subtitle/Secondary/Match Tolerance")->GetInt();
+		if (tolerance < 0)
+			tolerance = 0;
 
-	std::vector<int> m_starts(n), m_ends(n), s_starts(m), s_ends(m);
-	for (size_t i = 0; i < n; ++i) {
-		m_starts[i] = main_lines[i]->Start.GetMilliseconds();
-		m_ends[i] = main_lines[i]->End.GetMilliseconds();
-	}
-	for (size_t j = 0; j < m; ++j) {
-		s_starts[j] = sec_lines[j]->Start.GetMilliseconds();
-		s_ends[j] = sec_lines[j]->End.GetMilliseconds();
-	}
-
-	auto apply_match = [&](size_t i, size_t j) {
-		int ds = 0, de = 0;
-		int score = ScorePair(m_starts[i], m_ends[i], s_starts[j], s_ends[j], tolerance, ds, de);
-		matches[main_rows[i]] = MatchInfo{ sec_lines[j], score, ds, de };
-	};
-
-	// For very large files fall back to a linear greedy pass to avoid an
-	// impractical dynamic-programming table.
-	if (static_cast<uint64_t>(n) * static_cast<uint64_t>(m) > 50000000ULL) {
-		size_t next = 0;
+		std::vector<int> m_starts(n), m_ends(n), s_starts(m), s_ends(m);
 		for (size_t i = 0; i < n; ++i) {
-			int best_j = -1;
-			int best_score = 0;
-			for (size_t j = next; j < m; ++j) {
-				if (s_starts[j] > m_starts[i] + std::max(tolerance * 3, 1000))
-					break;
-				int ds = 0, de = 0;
-				int score = ScorePair(m_starts[i], m_ends[i], s_starts[j], s_ends[j], tolerance, ds, de);
-				if (score > best_score) {
-					best_score = score;
-					best_j = static_cast<int>(j);
-				}
-			}
-			if (best_j >= 0) {
-				apply_match(i, static_cast<size_t>(best_j));
-				next = static_cast<size_t>(best_j) + 1;
-			}
+			m_starts[i] = main_lines[i]->Start.GetMilliseconds();
+			m_ends[i] = main_lines[i]->End.GetMilliseconds();
 		}
-		return;
-	}
+		for (size_t j = 0; j < m; ++j) {
+			s_starts[j] = sec_lines[j]->Start.GetMilliseconds();
+			s_ends[j] = sec_lines[j]->End.GetMilliseconds();
+		}
 
-	// Monotonic sequence alignment: lines keep their order, gaps on either
-	// side are free, and each match earns its timing-similarity score.
-	const int loose = std::max(tolerance * 3, 1000);
-	std::vector<unsigned char> back(n * m, 0);
-	std::vector<int> prev(m + 1, 0), cur(m + 1, 0);
+		auto apply_match = [&](size_t i, size_t j) {
+			int ds = 0, de = 0;
+			int score = ScorePair(m_starts[i], m_ends[i], s_starts[j], s_ends[j], tolerance, ds, de);
+			matches[main_rows[i]] = MatchInfo{ sec_lines[j], score, ds, de };
+			matched_sec_row[main_rows[i]] = sec_line_rows[j];
+		};
 
-	for (size_t i = 1; i <= n; ++i) {
-		cur[0] = 0;
-		const int ms = m_starts[i - 1];
-		const int me = m_ends[i - 1];
-		for (size_t j = 1; j <= m; ++j) {
-			int best = prev[j];
-			unsigned char dir = 2; // skip this main line
-			if (cur[j - 1] > best) {
-				best = cur[j - 1];
-				dir = 3; // skip this secondary line
-			}
-			if (std::abs(ms - s_starts[j - 1]) <= loose) {
-				int ds = 0, de = 0;
-				int score = ScorePair(ms, me, s_starts[j - 1], s_ends[j - 1], tolerance, ds, de);
-				if (score > 0) {
-					int candidate = prev[j - 1] + score;
-					if (candidate > best) {
-						best = candidate;
-						dir = 1; // matched pair
+		const int loose = std::max(tolerance * 3, 1000);
+
+		// For very large files fall back to a linear greedy pass to avoid an
+		// impractical dynamic-programming table.
+		if (static_cast<uint64_t>(n) * static_cast<uint64_t>(m) > 50000000ULL) {
+			size_t next = 0;
+			for (size_t i = 0; i < n; ++i) {
+				int best_j = -1;
+				int best_score = 0;
+				for (size_t j = next; j < m; ++j) {
+					if (s_starts[j] > m_starts[i] + loose)
+						break;
+					int ds = 0, de = 0;
+					int score = ScorePair(m_starts[i], m_ends[i], s_starts[j], s_ends[j], tolerance, ds, de);
+					if (score > best_score) {
+						best_score = score;
+						best_j = static_cast<int>(j);
 					}
 				}
+				if (best_j >= 0) {
+					apply_match(i, static_cast<size_t>(best_j));
+					next = static_cast<size_t>(best_j) + 1;
+				}
 			}
-			cur[j] = best;
-			back[(i - 1) * m + (j - 1)] = dir;
-		}
-		prev.swap(cur);
-	}
-
-	size_t i = n, j = m;
-	while (i > 0 && j > 0) {
-		unsigned char dir = back[(i - 1) * m + (j - 1)];
-		if (dir == 1) {
-			apply_match(i - 1, j - 1);
-			--i;
-			--j;
-		}
-		else if (dir == 2) {
-			--i;
 		}
 		else {
-			--j;
+			// Monotonic sequence alignment: lines keep their order, gaps on
+			// either side are free, and each match earns its similarity score.
+			std::vector<unsigned char> back(n * m, 0);
+			std::vector<int> prev(m + 1, 0), cur(m + 1, 0);
+
+			for (size_t i = 1; i <= n; ++i) {
+				cur[0] = 0;
+				const int ms = m_starts[i - 1];
+				const int me = m_ends[i - 1];
+				for (size_t j = 1; j <= m; ++j) {
+					int best = prev[j];
+					unsigned char dir = 2; // skip this main line
+					if (cur[j - 1] > best) {
+						best = cur[j - 1];
+						dir = 3; // skip this secondary line
+					}
+					if (std::abs(ms - s_starts[j - 1]) <= loose) {
+						int ds = 0, de = 0;
+						int score = ScorePair(ms, me, s_starts[j - 1], s_ends[j - 1], tolerance, ds, de);
+						if (score > 0) {
+							int candidate = prev[j - 1] + score;
+							if (candidate > best) {
+								best = candidate;
+								dir = 1; // matched pair
+							}
+						}
+					}
+					cur[j] = best;
+					back[(i - 1) * m + (j - 1)] = dir;
+				}
+				prev.swap(cur);
+			}
+
+			size_t i = n, j = m;
+			while (i > 0 && j > 0) {
+				unsigned char dir = back[(i - 1) * m + (j - 1)];
+				if (dir == 1) {
+					apply_match(i - 1, j - 1);
+					--i;
+					--j;
+				}
+				else if (dir == 2) {
+					--i;
+				}
+				else {
+					--j;
+				}
+			}
 		}
 	}
+
+	// Build the ordered combined alignment. Matched pairs stay together; lines
+	// unmatched on either side are merged chronologically in the gaps so they
+	// remain visible as blank rows on the opposite pane.
+	auto emit_gap = [&](int m_begin, int m_end, int s_begin, int s_end) {
+		int mi = m_begin;
+		int si = s_begin;
+		auto skip_sec_comments = [&] {
+			while (si < s_end && sec_all[si]->Comment)
+				++si;
+		};
+		skip_sec_comments();
+		while (mi < m_end || si < s_end) {
+			bool take_main;
+			if (mi >= m_end)
+				take_main = false;
+			else if (si >= s_end)
+				take_main = true;
+			else
+				take_main = main_all[mi]->Start.GetMilliseconds() <= sec_all[si]->Start.GetMilliseconds();
+			if (take_main) {
+				alignment.push_back(AlignedRow{ main_all[mi], nullptr });
+				++mi;
+			}
+			else {
+				alignment.push_back(AlignedRow{ nullptr, sec_all[si] });
+				++si;
+				skip_sec_comments();
+			}
+		}
+	};
+
+	int m_prev = 0;
+	int s_prev = 0;
+	for (int mr = 0; mr < static_cast<int>(total_rows); ++mr) {
+		if (matched_sec_row[mr] < 0)
+			continue;
+		emit_gap(m_prev, mr, s_prev, matched_sec_row[mr]);
+		alignment.push_back(AlignedRow{ main_all[mr], matches[mr].line });
+		m_prev = mr + 1;
+		s_prev = matched_sec_row[mr] + 1;
+	}
+	emit_gap(m_prev, static_cast<int>(main_all.size()), s_prev, static_cast<int>(sec_all.size()));
 }
