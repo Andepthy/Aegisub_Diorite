@@ -41,6 +41,7 @@
 #include "grid_column.h"
 #include "options.h"
 #include "project.h"
+#include "secondary_subs.h"
 #include "utils.h"
 #include "selection_controller.h"
 #include "subs_controller.h"
@@ -51,6 +52,7 @@
 
 #include <algorithm>
 
+#include <wx/dc.h>
 #include <wx/dcbuffer.h>
 #include <wx/menu.h>
 #include <wx/scrolbar.h>
@@ -90,6 +92,7 @@ BaseGrid::BaseGrid(wxWindow* parent, agi::Context *context)
 
 	connections = agi::signal::make_vector({
 		context->ass->AddCommitListener(&BaseGrid::OnSubtitlesCommit, this),
+		context->secondarySubs->AddChangeListener([this] { Refresh(false); }),
 
 		context->selectionController->AddActiveLineListener(&BaseGrid::OnActiveLineChanged, this),
 		context->selectionController->AddSelectionListener([&]{ Refresh(false); }),
@@ -138,8 +141,12 @@ void BaseGrid::OnSubtitlesCommit(int type) {
 		SetColumnWidths();
 		Refresh(false);
 	} else if (type & AssFile::COMMIT_DIAG_TEXT) {
-		for (auto const& rect : text_refresh_rects)
-			RefreshRect(rect, false);
+		if (context->secondarySubs && context->secondarySubs->IsLoaded())
+			Refresh(false);
+		else {
+			for (auto const& rect : text_refresh_rects)
+				RefreshRect(rect, false);
+		}
 	}
 }
 
@@ -276,29 +283,62 @@ void BaseGrid::OnSeek() {
 }
 
 void BaseGrid::OnPaint(wxPaintEvent &) {
-	// Find which columns need to be repainted
-	std::vector<char> paint_columns;
-	paint_columns.resize(columns.size(), false);
-	bool any = false;
+	const bool show_secondary = context->secondarySubs && context->secondarySubs->IsLoaded();
+
+	int client_w = 0, h = 0;
+	GetClientSize(&client_w, &h);
+	const int w = client_w - scrollBar->GetSize().GetWidth();
+
+	const int divider = show_secondary ? 1 : 0;
+	const int pane_w = show_secondary ? mid(0, (w - divider) / 2, w) : w;
+	const int right_x = show_secondary ? pane_w + divider : w;
+
+	// Find which columns in each pane need to be repainted
+	std::vector<char> paint_left(columns.size(), false);
+	std::vector<char> paint_right(columns.size(), false);
+	bool any_left = false;
+	bool any_right = false;
 	for (wxRegionIterator region(GetUpdateRegion()); region; ++region) {
 		wxRect updrect = region.GetRect();
 		int x = 0;
 		for (size_t i : agi::util::range(columns.size())) {
 			int width = columns[i]->Width();
-			if (width && updrect.x < x + width && updrect.x + updrect.width > x) {
-				paint_columns[i] = true;
-				any = true;
+			if (width && x < pane_w) {
+				int visible_width = std::min(width, pane_w - x);
+				if (updrect.x < x + visible_width && updrect.x + updrect.width > x) {
+					paint_left[i] = true;
+					any_left = true;
+				}
+				if (show_secondary) {
+					int secondary_x = right_x + x;
+					if (updrect.x < secondary_x + visible_width && updrect.x + updrect.width > secondary_x) {
+						paint_right[i] = true;
+						any_right = true;
+					}
+				}
 			}
 			x += width;
 		}
 	}
 
-	if (!any) return;
+	// With the split view both panes are always repainted in full so that the
+	// two halves stay consistent even for partial invalidations.
+	if (show_secondary) {
+		paint_left.assign(columns.size(), false);
+		paint_right.assign(columns.size(), false);
+		any_left = any_right = false;
+		int x = 0;
+		for (size_t i : agi::util::range(columns.size())) {
+			if (x < pane_w) {
+				paint_left[i] = true;
+				paint_right[i] = true;
+				any_left = any_right = true;
+			}
+			x += columns[i]->Width();
+		}
+	}
 
-	int w = 0;
-	int h = 0;
-	GetClientSize(&w,&h);
-	w -= scrollBar->GetSize().GetWidth();
+	if (!any_left && !any_right) return;
 
 	wxAutoBufferedPaintDC dc(this);
 	dc.SetFont(font);
@@ -306,21 +346,22 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 	dc.SetBackground(row_colors.Default);
 	dc.Clear();
 
-	// Draw labels
+	const int grid_x = columns[0]->Width();
+
+	// Draw labels for both panes
 	dc.SetPen(*wxTRANSPARENT_PEN);
 	dc.SetBrush(row_colors.LeftCol);
-	dc.DrawRectangle(0, lineHeight, columns[0]->Width(), h-lineHeight);
+	if (grid_x > 0) {
+		dc.DrawRectangle(0, lineHeight, std::min(grid_x, pane_w), h - lineHeight);
+		if (show_secondary)
+			dc.DrawRectangle(right_x, lineHeight, std::min(grid_x, pane_w), h - lineHeight);
+	}
 
 	// Row colors
 	wxColour text_standard(to_wx(OPT_GET("Colour/Subtitle Grid/Standard")->GetColor()));
 	wxColour text_selection(to_wx(OPT_GET("Colour/Subtitle Grid/Selection")->GetColor()));
 	wxColour text_collision(to_wx(OPT_GET("Colour/Subtitle Grid/Collision")->GetColor()));
-
-	// First grid row
 	wxPen grid_pen(to_wx(OPT_GET("Colour/Subtitle Grid/Lines")->GetColor()));
-	dc.SetPen(grid_pen);
-	dc.DrawLine(0, 0, w, 0);
-	dc.SetPen(*wxTRANSPARENT_PEN);
 
 	auto paint_text = [&](wxString const& str, int x, int y, int col) {
 		int left = x + 4;
@@ -332,103 +373,141 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 		dc.DrawText(str, left, y + 2);
 	};
 
-	// Paint header
-	{
-		dc.SetTextForeground(text_standard);
-		dc.SetBrush(row_colors.Header);
-		dc.DrawRectangle(0, 0, w, lineHeight);
-
-		int x = 0;
-		for (size_t i : agi::util::range(columns.size())) {
-			if (paint_columns[i])
-				paint_text(columns[i]->Header(), x, 0, i);
-			x += columns[i]->Width();
-		}
-
-		dc.SetPen(grid_pen);
-		dc.DrawLine(0, lineHeight, w, lineHeight);
-	}
-
-	// Paint the rows
-	const int drawPerScreen = h/lineHeight + 1;
-	const int nDraw = mid(0, drawPerScreen, GetVisRows() - yPos);
-	const int grid_x = columns[0]->Width();
-
 	const auto active_line = context->selectionController->GetActiveLine();
 	auto const& selection = context->selectionController->GetSelectedSet();
-	visible_rows.clear();
+	const int drawPerScreen = h / lineHeight + 1;
+	const int nDraw = mid(0, drawPerScreen, GetVisRows() - yPos);
 
-	for (int i : agi::util::range(nDraw)) {
-		wxBrush color = row_colors.Default;
-		AssDialogue *curDiag = vis_index_line_map[i + yPos];
+	auto paint_pane = [&](int origin, bool secondary_pane, std::vector<char> const& paint_columns) {
+		if (pane_w <= 0) return;
 
-		bool inSel = !!selection.count(curDiag);
-		if (inSel && curDiag->Comment)
-			color = row_colors.SelectedComment;
-		else if (inSel)
-			color = row_colors.Selection;
-		else if (curDiag->Comment)
-			color = row_colors.Comment;
+		wxDCClipper clip(dc, wxRect(origin, 0, pane_w, h));
+		if (!secondary_pane)
+			visible_rows.clear();
 
-		if (OPT_GET("Subtitle/Grid/Highlight Subtitles in Frame")->GetBool() && IsDisplayed(curDiag)) {
-			if (color == row_colors.Default)
-				color = row_colors.Visible;
-			visible_rows.push_back(i + yPos);
-		}
-
-		if (curDiag->Fold.hasFold() && !inSel) {
-			color = curDiag->Fold.isFolded() ? row_colors.FoldClosed : row_colors.FoldOpen;
-		}
-
-		dc.SetBrush(color);
-
-		// Draw row background color
-		if (color != row_colors.Default) {
-			dc.SetPen(*wxTRANSPARENT_PEN);
-			dc.DrawRectangle(grid_x, (i + 1) * lineHeight + 1, w, lineHeight);
-		}
-
-		if (active_line != curDiag && curDiag->CollidesWith(active_line))
-			dc.SetTextForeground(text_collision);
-		else if (inSel)
-			dc.SetTextForeground(text_selection);
-		else
+		// Paint header
+		{
 			dc.SetTextForeground(text_standard);
+			dc.SetBrush(row_colors.Header);
+			dc.SetPen(*wxTRANSPARENT_PEN);
+			dc.DrawRectangle(origin, 0, pane_w, lineHeight);
 
-		// Draw text
-		int x = 0;
-		int y = (i + 1) * lineHeight;
-		for (size_t j : agi::util::range(columns.size())) {
-			if (paint_columns[j])
-				columns[j]->Paint(dc, x, y, curDiag, context);
-			x += columns[j]->Width();
+			int x = 0;
+			for (size_t i : agi::util::range(columns.size())) {
+				if (paint_columns[i])
+					paint_text(columns[i]->Header(), origin + x, 0, i);
+				x += columns[i]->Width();
+			}
+
+			dc.SetPen(grid_pen);
+			dc.DrawLine(origin, lineHeight, origin + pane_w, lineHeight);
+			dc.SetPen(*wxTRANSPARENT_PEN);
 		}
 
-		// Draw grid
-		dc.SetPen(grid_pen);
-		dc.DrawLine(0, y + lineHeight, w , y + lineHeight);
-		dc.SetPen(*wxTRANSPARENT_PEN);
-	}
+		// Paint the rows
+		for (int i : agi::util::range(nDraw)) {
+			AssDialogue *curDiag = vis_index_line_map[i + yPos];
+			AssDialogue *secDiag = nullptr;
+			wxBrush color = row_colors.Default;
 
-	// Draw grid columns
-	{
-		int maxH = (nDraw + 1) * lineHeight;
-		int x = 0;
-		dc.SetPen(grid_pen);
-		for (auto const& column : columns) {
-			x += column->Width();
-			if (x < w)
-				dc.DrawLine(x, 0, x, maxH);
+			bool inSel = !!selection.count(curDiag);
+			if (!secondary_pane) {
+				if (inSel && curDiag->Comment)
+					color = row_colors.SelectedComment;
+				else if (inSel)
+					color = row_colors.Selection;
+				else if (curDiag->Comment)
+					color = row_colors.Comment;
+
+				if (OPT_GET("Subtitle/Grid/Highlight Subtitles in Frame")->GetBool() && IsDisplayed(curDiag)) {
+					if (color == row_colors.Default)
+						color = row_colors.Visible;
+					visible_rows.push_back(i + yPos);
+				}
+
+				if (curDiag->Fold.hasFold() && !inSel)
+					color = curDiag->Fold.isFolded() ? row_colors.FoldClosed : row_colors.FoldOpen;
+			}
+			else {
+				secDiag = context->secondarySubs->MatchedForRow(curDiag->Row);
+				if (secDiag) {
+					if (inSel)
+						color = row_colors.Selection;
+					else if (secDiag->Comment)
+						color = row_colors.Comment;
+				}
+			}
+
+			dc.SetBrush(color);
+
+			// Draw row background color
+			if (color != row_colors.Default && pane_w > grid_x) {
+				dc.SetPen(*wxTRANSPARENT_PEN);
+				dc.DrawRectangle(origin + grid_x, (i + 1) * lineHeight + 1, pane_w - grid_x, lineHeight);
+			}
+
+			if (!secondary_pane) {
+				if (active_line != curDiag && curDiag->CollidesWith(active_line))
+					dc.SetTextForeground(text_collision);
+				else if (inSel)
+					dc.SetTextForeground(text_selection);
+				else
+					dc.SetTextForeground(text_standard);
+			}
+			else {
+				if (inSel)
+					dc.SetTextForeground(text_selection);
+				else
+					dc.SetTextForeground(text_standard);
+			}
+
+			// Draw text
+			int x = 0;
+			int y = (i + 1) * lineHeight;
+			for (size_t j : agi::util::range(columns.size())) {
+				if (paint_columns[j]) {
+					if (!secondary_pane)
+						columns[j]->Paint(dc, origin + x, y, curDiag, context);
+					else if (secDiag)
+						columns[j]->Paint(dc, origin + x, y, secDiag, context);
+				}
+				x += columns[j]->Width();
+			}
+
+			// Draw grid line
+			dc.SetPen(grid_pen);
+			dc.DrawLine(origin, y + lineHeight, origin + pane_w, y + lineHeight);
+			dc.SetPen(*wxTRANSPARENT_PEN);
 		}
-		dc.DrawLine(0, 0, 0, maxH);
-		dc.DrawLine(w, 0, w, maxH);
-	}
 
-	if (active_line && active_line->Fold.getVisibleRow() >= yPos && active_line->Fold.getVisibleRow() < yPos + nDraw) {
-		dc.SetPen(wxPen(to_wx(OPT_GET("Colour/Subtitle Grid/Active Border")->GetColor())));
-		dc.SetBrush(*wxTRANSPARENT_BRUSH);
-		dc.DrawRectangle(0, (active_line->Fold.getVisibleRow() - yPos + 1) * lineHeight, w, lineHeight + 1);
-	}
+		// Draw grid columns
+		{
+			int maxH = (nDraw + 1) * lineHeight;
+			int x = 0;
+			dc.SetPen(grid_pen);
+			for (auto const& column : columns) {
+				x += column->Width();
+				if (x < pane_w)
+					dc.DrawLine(origin + x, 0, origin + x, maxH);
+			}
+			dc.DrawLine(origin, 0, origin, maxH);
+			dc.DrawLine(origin + pane_w, 0, origin + pane_w, maxH);
+		}
+
+		if (active_line) {
+			int active_vis_row = active_line->Fold.getVisibleRow();
+			if (active_vis_row >= yPos && active_vis_row < yPos + nDraw) {
+				dc.SetPen(wxPen(to_wx(OPT_GET("Colour/Subtitle Grid/Active Border")->GetColor())));
+				dc.SetBrush(*wxTRANSPARENT_BRUSH);
+				dc.DrawRectangle(origin, (active_vis_row - yPos + 1) * lineHeight, pane_w, lineHeight + 1);
+			}
+		}
+	};
+
+	if (any_left)
+		paint_pane(0, false, paint_left);
+	if (show_secondary && any_right)
+		paint_pane(right_x, true, paint_right);
 }
 
 void BaseGrid::OnSize(wxSizeEvent &) {
@@ -460,15 +539,24 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 	if (!dlg) row = 0;
 
 	// Find the column the mouse is over
-	int colx = event.GetX();
+	const bool show_secondary = context->secondarySubs && context->secondarySubs->IsLoaded();
+	int client_w = GetClientSize().GetWidth();
+	const int total_w = client_w - scrollBar->GetSize().GetWidth();
+	const int pane_w = show_secondary ? mid(0, (total_w - 1) / 2, total_w) : total_w;
+	const int right_x = show_secondary ? pane_w + 1 : total_w;
+	const bool in_secondary = show_secondary && event.GetX() >= right_x;
+
+	int colx = event.GetX() - (in_secondary ? right_x : 0);
 	int col;
-	for (col = 0; col < columns.size(); col++) {
+	for (col = 0; col < static_cast<int>(columns.size()); col++) {
 		int w = columns[col]->Width();
 		if (colx < w) {
 			break;
 		}
 		colx -= w;
 	}
+	if (col >= static_cast<int>(columns.size()))
+		col = static_cast<int>(columns.size()) - 1;
 
 	if (event.ButtonDown() && OPT_GET("Subtitle/Grid/Focus Allow")->GetBool())
 		SetFocus();
@@ -499,7 +587,7 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 		CaptureMouse();
 	}
 
-	if (dlg && columns[col]->OnMouseEvent(dlg, context, event)) {
+	if (dlg && !in_secondary && columns[col]->OnMouseEvent(dlg, context, event)) {
 		return;
 	}
 

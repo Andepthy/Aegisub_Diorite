@@ -29,6 +29,7 @@ class InitialLineState;
 class SelectionController;
 class FoldController;
 class SubsController;
+class SecondarySubs;
 class SubsEditBox;
 class BaseGrid;
 class TextSelectionController;
@@ -46,6 +47,7 @@ struct Context {
 	std::unique_ptr<AssFile> ass;
 	std::unique_ptr<TextSelectionController> textSelectionController;
 	std::unique_ptr<SubsController> subsController;
+	std::unique_ptr<SecondarySubs> secondarySubs;
 	std::unique_ptr<Project> project;
 	std::unique_ptr<Automation4::ScriptManager> local_scripts;
 	std::unique_ptr<SelectionController> selectionController;

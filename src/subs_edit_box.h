@@ -309,6 +309,19 @@ class SubsEditBox final : public wxPanel {
 	SubsTextEditCtrl *edit_ctrl;
 	wxTextCtrl *secondary_editor;
 
+	// Secondary subtitle comparison editor
+	wxSizer *secondary_sub_sizer;
+	wxStaticText *secondary_sub_label;
+	wxTextCtrl *secondary_sub_edit;
+	AssDialogue *secondary_line = nullptr;
+	unsigned long long secondary_generation = 0;
+	bool secondary_sub_visible = false;
+	bool secondary_edit_guard = false;
+	void OnSecondaryChanged();
+	void OnSecondaryText(wxCommandEvent&);
+	void SetSecondaryEditorVisible(bool show);
+	void UpdateSecondarySubEditor();
+
 public:
 	/// @brief Constructor
 	/// @param parent Parent window

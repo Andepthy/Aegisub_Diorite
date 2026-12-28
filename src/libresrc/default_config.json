@@ -448,6 +448,9 @@
 		"Show Original": false,
 		"Localization Match": false,
 		"Better View": true,
+		"Secondary" : {
+			"Match Tolerance" : 1000
+		},
 		"Time Edit" : {
 			"Insert Mode" : true
 		}

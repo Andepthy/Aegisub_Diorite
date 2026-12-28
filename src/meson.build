@@ -154,6 +154,7 @@ aegisub_src = files(
     'perspective_geometry.cpp',
     'persist_location.cpp',
     'scan_video_decoder.cpp',
+    'secondary_subs.cpp',
     'localization/localization_loader.cpp',
     'localization/localization_matcher.cpp',
     'localization/localization_project.cpp',

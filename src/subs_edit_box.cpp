@@ -57,6 +57,7 @@
 #include "placeholder_ctrl.h"
 #include "project.h"
 #include "retina_helper.h"
+#include "secondary_subs.h"
 #include "selection_controller.h"
 #include "subs_edit_ctrl.h"
 #include "text_selection_controller.h"
@@ -401,6 +402,17 @@ SubsEditBox::SubsEditBox(wxWindow *parent, agi::Context *context)
 	//      https://github.com/wangqr/Aegisub/issues/4
 	edit_ctrl->SetInitialSize(secondary_editor->GetSize());
 
+	// Secondary subtitle editor shown below the main editor when a secondary
+	// subtitle file is loaded for comparison.
+	long secondary_style = (OPT_GET("App/Dark Mode")->GetBool() ? wxBORDER_SIMPLE : wxBORDER_SUNKEN) | wxTE_MULTILINE;
+	secondary_sub_sizer = new wxBoxSizer(wxVERTICAL);
+	secondary_sub_label = new wxStaticText(this, -1, _("Secondary Subtitle"));
+	secondary_sub_edit = new wxTextCtrl(this, -1, "", wxDefaultPosition, wxDefaultSize, secondary_style);
+	secondary_sub_edit->SetToolTip(_("Matched line from the secondary subtitle file. Edits are applied to the secondary subtitle in memory; save it to write the changes back to disk."));
+	secondary_sub_sizer->Add(secondary_sub_label, wxSizerFlags().Expand().Border(wxBOTTOM, 2));
+	secondary_sub_sizer->Add(secondary_sub_edit, wxSizerFlags(1).Expand());
+	secondary_sub_edit->Bind(wxEVT_TEXT, &SubsEditBox::OnSecondaryText, this);
+
 	main_sizer->Add(secondary_editor, wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT | wxBOTTOM, 3));
 
 	// Localization match panel: pick a matched localized text and replace the
@@ -428,6 +440,8 @@ SubsEditBox::SubsEditBox(wxWindow *parent, agi::Context *context)
 	main_sizer->Hide(localization_sizer);
 
 	main_sizer->Add(edit_ctrl, wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT | wxBOTTOM, 3));
+	main_sizer->Add(secondary_sub_sizer, wxSizerFlags(1).Expand().Border(wxLEFT | wxRIGHT | wxBOTTOM, 3));
+	main_sizer->Hide(secondary_sub_sizer);
 	main_sizer->Hide(secondary_editor);
 
 	bottom_sizer = new wxBoxSizer(wxHORIZONTAL);
@@ -465,6 +479,7 @@ SubsEditBox::SubsEditBox(wxWindow *parent, agi::Context *context)
 		context->selectionController->AddActiveLineListener(&SubsEditBox::OnActiveLineChanged, this),
 		context->selectionController->AddSelectionListener(&SubsEditBox::OnSelectedSetChanged, this),
 		context->initialLineState->AddChangeListener(&SubsEditBox::OnLineInitialTextChanged, this),
+		context->secondarySubs->AddChangeListener(&SubsEditBox::OnSecondaryChanged, this),
 	 });
 
 	context->textSelectionController->SetControl(edit_ctrl);
@@ -1276,6 +1291,7 @@ void SubsEditBox::OnActiveLineChanged(AssDialogue *new_line) {
 	// [actor_MRU] END
 	if (localization_box && localization_box->IsChecked())
 		RefreshLocalizationMatches();
+	UpdateSecondarySubEditor();
 }
 
 void SubsEditBox::OnSelectedSetChanged() {
@@ -1497,6 +1513,7 @@ void SubsEditBox::SetControlsState(bool state) {
 		wxEventBlocker blocker(this);
 		edit_ctrl->SetTextTo("");
 	}
+	UpdateSecondarySubEditor();
 	UpdateJoinButtons();
 }
 
@@ -1782,6 +1799,95 @@ void SubsEditBox::UpdateSecondaryEditor() {
 	if (!split_box || !split_box->IsChecked() || !c || !c->initialLineState) return;
 	wxString raw_text = to_wx(c->initialLineState->GetInitialText());
 	secondary_editor->SetValue(MakeDisplayText(raw_text));
+}
+
+void SubsEditBox::OnSecondaryChanged() {
+	if (!c || !c->secondarySubs) return;
+	SetSecondaryEditorVisible(c->secondarySubs->IsLoaded());
+	UpdateSecondarySubEditor();
+}
+
+void SubsEditBox::SetSecondaryEditorVisible(bool show) {
+	if (!secondary_sub_sizer || secondary_sub_visible == show) return;
+	secondary_sub_visible = show;
+	Freeze();
+	GetSizer()->Show(secondary_sub_sizer, show);
+	Fit();
+	SetMinSize(GetSize());
+	wxSizer *parent_sizer = GetParent() ? GetParent()->GetSizer() : nullptr;
+	if (parent_sizer) parent_sizer->Layout();
+	Thaw();
+}
+
+void SubsEditBox::UpdateSecondarySubEditor() {
+	if (!secondary_sub_edit || !secondary_sub_label || !c || !c->secondarySubs) return;
+
+	AssDialogue *sec = nullptr;
+	if (line && c->secondarySubs->IsLoaded())
+		sec = c->secondarySubs->MatchedForLine(line);
+	AssDialogue *previous_sec = secondary_line;
+	unsigned long long generation = c->secondarySubs->Generation();
+	bool reloaded = secondary_generation != generation;
+	secondary_generation = generation;
+	secondary_line = sec;
+
+	wxString label;
+	if (c->secondarySubs->IsLoaded()) {
+		label = _("Secondary");
+		label += wxS(": ");
+		label += wxString(c->secondarySubs->Filename().filename().wstring());
+		if (c->secondarySubs->IsModified())
+			label += wxS(" *");
+		if (line) {
+			if (sec) {
+				label += wxString::Format(wxS("  |  #%d  %s - %s"), sec->Row + 1,
+					to_wx(sec->Start.GetAssFormatted()).c_str(),
+					to_wx(sec->End.GetAssFormatted()).c_str());
+				SecondarySubs::MatchInfo const *info = c->secondarySubs->MatchInfoForLine(line);
+				if (info) {
+					if (info->start_diff_ms == 0 && info->end_diff_ms == 0)
+						label += _("  [exact time]");
+					else
+						label += wxString::Format(_("  [fuzzy: start %+d ms, end %+d ms]"), info->start_diff_ms, info->end_diff_ms);
+				}
+			}
+			else {
+				label += _("  |  no matching line");
+			}
+		}
+	}
+	else {
+		label = _("Secondary Subtitle");
+	}
+	secondary_sub_label->SetLabel(label);
+
+	wxString display;
+	if (sec) {
+		display = to_wx(sec->Text.get());
+		if (better_view_enabled_)
+			display = ConvertAssVisualBreaks(display);
+	}
+
+	secondary_edit_guard = true;
+	if (reloaded || previous_sec != sec || secondary_sub_edit->GetValue() != display)
+		secondary_sub_edit->ChangeValue(display);
+	secondary_edit_guard = false;
+
+	bool editable = sec != nullptr && controls_enabled;
+	secondary_sub_edit->Enable(editable);
+	secondary_sub_edit->SetEditable(editable);
+}
+
+void SubsEditBox::OnSecondaryText(wxCommandEvent&) {
+	if (secondary_edit_guard || !secondary_line || !c || !c->secondarySubs)
+		return;
+	if (!c->secondarySubs->IsLoaded())
+		return;
+
+	std::string raw_text = from_wx(EditorDisplayToAss(secondary_sub_edit->GetValue()));
+	if (raw_text == secondary_line->Text.get())
+		return;
+	c->secondarySubs->SetLineText(secondary_line, raw_text);
 }
 
 wxString SubsEditBox::MakeDisplayText(wxString const& raw) const {

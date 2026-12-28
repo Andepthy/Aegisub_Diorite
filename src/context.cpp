@@ -25,6 +25,7 @@
 #include "options.h"
 #include "project.h"
 #include "search_replace_engine.h"
+#include "secondary_subs.h"
 #include "selection_controller.h"
 #include "subs_controller.h"
 #include "text_selection_controller.h"
@@ -38,6 +39,7 @@ Context::Context()
 : ass(make_unique<AssFile>())
 , textSelectionController(make_unique<TextSelectionController>())
 , subsController(make_unique<SubsController>(this))
+, secondarySubs(make_unique<SecondarySubs>(this))
 , project(make_unique<Project>(this))
 , local_scripts(make_unique<Automation4::LocalScriptManager>(this))
 , selectionController(make_unique<SelectionController>(this))

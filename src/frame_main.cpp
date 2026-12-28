@@ -55,6 +55,7 @@
 #include "main.h"
 #include "options.h"
 #include "project.h"
+#include "secondary_subs.h"
 #include "subs_controller.h"
 #include "subs_edit_box.h"
 #include "utils.h"
@@ -576,6 +577,11 @@ void FrameMain::OnCloseWindow(wxCloseEvent &event) {
 
 	context->videoController->Stop();
 	context->audioController->Stop();
+
+	if (!ConfirmSaveSecondarySubs(context.get())) {
+		event.Veto();
+		return;
+	}
 
 	// Ask user if he wants to save first
 	if (context->subsController->TryToClose(event.CanVeto()) == wxCANCEL) {

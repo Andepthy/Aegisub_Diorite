@@ -44,6 +44,7 @@
 #include "../options.h"
 #include "../project.h"
 #include "../search_replace_engine.h"
+#include "../secondary_subs.h"
 #include "../selection_controller.h"
 #include "../subs_edit_box.h"
 #include "../subs_controller.h"
@@ -58,6 +59,7 @@
 #include <libaegisub/make_unique.h>
 
 #include <boost/range/algorithm/copy.hpp>
+#include <exception>
 #include <wx/msgdlg.h>
 #include <wx/choicdlg.h>
 #include <wx/filedlg.h>
@@ -353,6 +355,102 @@ void load_subtitles(agi::Context *c, agi::fs::path const& path, std::string cons
 #endif
 }
 
+bool load_secondary_subtitles(agi::Context *c, agi::fs::path const& path) {
+	try {
+		c->secondarySubs->Load(path);
+		return true;
+	}
+	catch (agi::UserCancelException const&) {
+		return false;
+	}
+	catch (agi::Exception const& e) {
+		wxMessageBox(to_wx(e.GetMessage()), _("Error loading secondary subtitles"), wxOK | wxICON_ERROR | wxCENTER, c->parent);
+		return false;
+	}
+	catch (std::exception const& e) {
+		wxMessageBox(to_wx(std::string(e.what())), _("Error loading secondary subtitles"), wxOK | wxICON_ERROR | wxCENTER, c->parent);
+		return false;
+	}
+	catch (...) {
+		wxMessageBox(_("Unknown error"), _("Error loading secondary subtitles"), wxOK | wxICON_ERROR | wxCENTER, c->parent);
+		return false;
+	}
+}
+
+bool save_secondary_subtitles(agi::Context *c) {
+	try {
+		c->secondarySubs->Save();
+		return true;
+	}
+	catch (agi::Exception const& e) {
+		wxMessageBox(to_wx(e.GetMessage()), _("Error saving secondary subtitles"), wxOK | wxICON_ERROR | wxCENTER, c->parent);
+		return false;
+	}
+	catch (std::exception const& e) {
+		wxMessageBox(to_wx(std::string(e.what())), _("Error saving secondary subtitles"), wxOK | wxICON_ERROR | wxCENTER, c->parent);
+		return false;
+	}
+	catch (...) {
+		wxMessageBox(_("Unknown error"), _("Error saving secondary subtitles"), wxOK | wxICON_ERROR | wxCENTER, c->parent);
+		return false;
+	}
+}
+
+bool close_secondary_subtitles(agi::Context *c) {
+	if (!ConfirmSaveSecondarySubs(c))
+		return false;
+	c->secondarySubs->Close();
+	return true;
+}
+
+struct subtitle_secondary_open final : public Command {
+	CMD_NAME("subtitle/secondary/open")
+	STR_MENU("Open &Secondary Subtitles...")
+	STR_DISP("Open Secondary Subtitles")
+	STR_HELP("Open a second subtitle file to compare against the main subtitles")
+
+	void operator()(agi::Context *c) override {
+		auto filename = OpenFileSelector(_("Open secondary subtitles file"), "Path/Last/Subtitles", "", "", SubtitleFormat::GetWildcards(0), c->parent);
+		if (!filename.empty()) {
+			if (!ConfirmSaveSecondarySubs(c))
+				return;
+			load_secondary_subtitles(c, filename);
+		}
+	}
+};
+
+struct subtitle_secondary_close final : public Command {
+	CMD_NAME("subtitle/secondary/close")
+	STR_MENU("&Close Secondary Subtitles")
+	STR_DISP("Close Secondary Subtitles")
+	STR_HELP("Unload the secondary subtitle file")
+	CMD_TYPE(COMMAND_VALIDATE)
+
+	void operator()(agi::Context *c) override {
+		close_secondary_subtitles(c);
+	}
+
+	bool Validate(const agi::Context *c) override {
+		return c->secondarySubs && c->secondarySubs->IsLoaded();
+	}
+};
+
+struct subtitle_secondary_save final : public Command {
+	CMD_NAME("subtitle/secondary/save")
+	STR_MENU("Save Secondary Sub&titles")
+	STR_DISP("Save Secondary Subtitles")
+	STR_HELP("Write changes made to the secondary subtitle file back to disk")
+	CMD_TYPE(COMMAND_VALIDATE)
+
+	void operator()(agi::Context *c) override {
+		save_secondary_subtitles(c);
+	}
+
+	bool Validate(const agi::Context *c) override {
+		return c->secondarySubs && c->secondarySubs->IsLoaded() && c->secondarySubs->IsModified();
+	}
+};
+
 struct subtitle_new final : public Command {
 	CMD_NAME("subtitle/new")
 	CMD_ICON(new_toolbutton)
@@ -637,6 +735,9 @@ namespace cmd {
 		reg(agi::make_unique<subtitle_open_autosave>());
 		reg(agi::make_unique<subtitle_open_charset>());
 		reg(agi::make_unique<subtitle_open_video>());
+		reg(agi::make_unique<subtitle_secondary_open>());
+		reg(agi::make_unique<subtitle_secondary_close>());
+		reg(agi::make_unique<subtitle_secondary_save>());
 		reg(agi::make_unique<subtitle_properties>());
 		reg(agi::make_unique<subtitle_save>());
 		reg(agi::make_unique<subtitle_save_as>());
