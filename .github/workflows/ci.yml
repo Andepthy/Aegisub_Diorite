@@ -670,8 +670,8 @@ jobs:
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
       GH_REPO: ${{ github.repository }}
-      RELEASE_TAG: v0.1.1-beta
-      RELEASE_TITLE: Aegisub Diorite v0.1.1 Beta
+      RELEASE_TAG: v0.1.2-beta
+      RELEASE_TITLE: Aegisub Diorite v0.1.2 Beta
       RELEASE_NOTES: Beta版本，可能会遇到各种问题
     steps:
       # gh resolves the release repository from the checkout's origin remote.
