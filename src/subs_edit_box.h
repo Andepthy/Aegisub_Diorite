@@ -342,4 +342,5 @@ public:
 	bool BetterViewEnabled() const { return better_view_enabled_; }
 	/// Is keyboard focus currently in the secondary subtitle editor?
 	bool SecondaryEditorHasFocus() const;
+	void FocusSecondaryEditor();
 };

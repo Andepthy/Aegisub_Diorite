@@ -36,6 +36,7 @@
 #include "ass_dialogue.h"
 #include "ass_file.h"
 #include "audio_box.h"
+#include "command/command.h"
 #include "compat.h"
 #include "fold_controller.h"
 #include "grid_column.h"
@@ -45,6 +46,7 @@
 #include "utils.h"
 #include "selection_controller.h"
 #include "subs_controller.h"
+#include "subs_edit_box.h"
 #include "video_controller.h"
 
 #include <libaegisub/make_unique.h>
@@ -54,6 +56,7 @@
 
 #include <wx/dc.h>
 #include <wx/dcbuffer.h>
+#include <wx/intl.h>
 #include <wx/menu.h>
 #include <wx/scrolbar.h>
 #include <wx/sizer.h>
@@ -583,7 +586,7 @@ void BaseGrid::OnPaint(wxPaintEvent &) {
 			dc.DrawLine(origin + pane_w, 0, origin + pane_w, maxH);
 		}
 
-		if (active_line) {
+		if (active_line && !focused_extra) {
 			int active_vis_row = MainRowToView(active_line->Row);
 			if (active_vis_row >= yPos && active_vis_row < yPos + nDraw) {
 				dc.SetPen(wxPen(to_wx(OPT_GET("Colour/Subtitle Grid/Active Border")->GetColor())));
@@ -693,6 +696,7 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 
 	// Clicking a secondary-only gap row selects that secondary line for editing
 	if ((click || dclick) && sec_only && !holding && !shift && !ctrl && !alt) {
+		context->selectionController->SetSelectedSet({});
 		if (context->secondarySubs)
 			context->secondarySubs->SetFocusedExtra(sec_only);
 		if (dclick) {
@@ -782,6 +786,40 @@ void BaseGrid::OnMouseEvent(wxMouseEvent &event) {
 
 void BaseGrid::OnContextMenu(wxContextMenuEvent &evt) {
 	wxPoint pos = evt.GetPosition();
+	const bool show_secondary = context->secondarySubs && context->secondarySubs->IsLoaded();
+
+	// Right-clicking a secondary row operates on that secondary subtitle line.
+	if (show_secondary && pos != wxDefaultPosition) {
+		wxPoint client = ScreenToClient(pos);
+		int total_w = GetClientSize().GetWidth() - scrollBar->GetSize().GetWidth();
+		int pane_w = mid(0, (total_w - 1) / 2, total_w);
+		int right_x = pane_w + 1;
+		if (client.x >= right_x && client.y > lineHeight) {
+			int row = client.y / lineHeight + yPos - 1;
+			if (row >= 0 && row < GetVisRows() && view_rows[row].secondary) {
+				AssDialogue *sec_line = view_rows[row].secondary;
+				context->selectionController->SetSelectedSet({});
+				if (!view_rows[row].main)
+					context->secondarySubs->SetFocusedExtra(sec_line);
+
+				wxMenu menu;
+				int id_delete = wxWindow::NewControlId();
+				cmd::Command *delete_cmd = cmd::get("edit/line/delete");
+				menu.Append(id_delete, delete_cmd ? delete_cmd->StrDisplay(context) : _("Delete Lines"));
+				menu.Bind(wxEVT_MENU, [this, sec_line](wxCommandEvent&) {
+					if (!context->secondarySubs)
+						return;
+					context->secondarySubs->DeleteLine(sec_line);
+					if (context->subsEditBox)
+						context->subsEditBox->FocusSecondaryEditor();
+				}, id_delete);
+				PopupMenu(&menu);
+				wxWindow::UnreserveControlId(id_delete, 1);
+				return;
+			}
+		}
+	}
+
 	if (pos == wxDefaultPosition || ScreenToClient(pos).y > lineHeight) {
 		if (!context_menu) context_menu = menu::GetMenu("grid_context", (wxID_HIGHEST + 1) + 8000, context);
 		menu::OpenPopupMenu(context_menu.get(), this);

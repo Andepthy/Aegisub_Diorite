@@ -45,6 +45,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
+#include <iterator>
 
 #include <wx/intl.h>
 #include <wx/msgdlg.h>
@@ -246,7 +247,7 @@ void SecondarySubs::SetLineText(AssDialogue *line, std::string const& text) {
 
 	line->Text = boost::flyweight<std::string>(text);
 
-	if (coalesce_line == line && !undo_stack.empty()) {
+	if (coalesce_line == line && !undo_stack.empty() && undo_stack.back().kind == EditOp::Text) {
 		undo_stack.back().after = text;
 		if (undo_stack.back().after == undo_stack.back().before) {
 			undo_stack.pop_back();
@@ -254,7 +255,12 @@ void SecondarySubs::SetLineText(AssDialogue *line, std::string const& text) {
 		}
 	}
 	else {
-		undo_stack.push_back(TextEdit{ line, old_text, text });
+		EditOp op;
+		op.kind = EditOp::Text;
+		op.line = line;
+		op.before = old_text;
+		op.after = text;
+		undo_stack.push_back(std::move(op));
 		coalesce_line = line;
 	}
 
@@ -263,32 +269,120 @@ void SecondarySubs::SetLineText(AssDialogue *line, std::string const& text) {
 	AnnounceChange();
 }
 
+void SecondarySubs::RenumberLines() {
+	int row = 0;
+	for (auto& line : file->Events)
+		line.Row = row++;
+}
+
+void SecondarySubs::DeleteLine(AssDialogue *line) {
+	if (!loaded || !line)
+		return;
+	auto it = file->iterator_to(*line);
+	if (it == file->Events.end())
+		return;
+
+	int index = 0;
+	for (auto pos = file->Events.begin(); pos != it; ++pos)
+		++index;
+
+	EditOp op;
+	op.kind = EditOp::DeleteLine;
+	op.line_index = index;
+	op.saved_line = std::make_shared<AssDialogue>(*line);
+
+	if (focused_extra == line)
+		focused_extra = nullptr;
+	file->Events.erase(it);
+	delete line;
+
+	RenumberLines();
+	undo_stack.push_back(std::move(op));
+	redo_stack.clear();
+	coalesce_line = nullptr;
+	UpdateModified();
+	RebuildAlignment();
+	NotifyRowsChanged();
+}
+
 void SecondarySubs::Undo() {
 	if (undo_stack.empty())
 		return;
 
-	TextEdit entry = undo_stack.back();
+	EditOp entry = std::move(undo_stack.back());
 	undo_stack.pop_back();
-	if (entry.line)
-		entry.line->Text = boost::flyweight<std::string>(entry.before);
-	redo_stack.push_back(entry);
 	coalesce_line = nullptr;
+
+	bool rows_changed = false;
+	if (entry.kind == EditOp::DeleteLine) {
+		int line_count = 0;
+		for (auto pos = file->Events.begin(); pos != file->Events.end(); ++pos)
+			++line_count;
+		int insert_pos = std::clamp(entry.line_index, 0, line_count);
+		auto it = file->Events.begin();
+		std::advance(it, insert_pos);
+		AssDialogue *restored = new AssDialogue(*entry.saved_line);
+		file->Events.insert(it, *restored);
+		RenumberLines();
+		RebuildAlignment();
+
+		focused_extra = nullptr;
+		for (auto const& row : alignment) {
+			if (!row.main_line && row.secondary_line == restored) {
+				focused_extra = restored;
+				break;
+			}
+		}
+		rows_changed = true;
+	}
+	else if (entry.line) {
+		entry.line->Text = boost::flyweight<std::string>(entry.before);
+	}
+
+	redo_stack.push_back(std::move(entry));
 	UpdateModified();
-	AnnounceChange();
+	if (rows_changed)
+		NotifyRowsChanged();
+	else
+		AnnounceChange();
 }
 
 void SecondarySubs::Redo() {
 	if (redo_stack.empty())
 		return;
 
-	TextEdit entry = redo_stack.back();
+	EditOp entry = std::move(redo_stack.back());
 	redo_stack.pop_back();
-	if (entry.line)
-		entry.line->Text = boost::flyweight<std::string>(entry.after);
-	undo_stack.push_back(entry);
 	coalesce_line = nullptr;
+
+	bool rows_changed = false;
+	if (entry.kind == EditOp::DeleteLine) {
+		auto it = file->Events.begin();
+		int line_count = 0;
+		for (auto pos = file->Events.begin(); pos != file->Events.end(); ++pos)
+			++line_count;
+		if (entry.line_index >= 0 && entry.line_index < line_count) {
+			std::advance(it, entry.line_index);
+			AssDialogue *target = &*it;
+			if (focused_extra == target)
+				focused_extra = nullptr;
+			file->Events.erase(it);
+			delete target;
+			RenumberLines();
+			RebuildAlignment();
+			rows_changed = true;
+		}
+	}
+	else if (entry.line) {
+		entry.line->Text = boost::flyweight<std::string>(entry.after);
+	}
+
+	undo_stack.push_back(std::move(entry));
 	UpdateModified();
-	AnnounceChange();
+	if (rows_changed)
+		NotifyRowsChanged();
+	else
+		AnnounceChange();
 }
 
 void SecondarySubs::OnMainCommit(int type) {

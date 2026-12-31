@@ -634,6 +634,11 @@ bool SubsEditBox::SecondaryEditorHasFocus() const {
 	return secondary_sub_edit && wxWindow::FindFocus() == secondary_sub_edit;
 }
 
+void SubsEditBox::FocusSecondaryEditor() {
+	if (secondary_sub_edit && secondary_sub_edit->IsShownOnScreen() && secondary_sub_edit->IsEnabled())
+		secondary_sub_edit->SetFocus();
+}
+
 void SubsEditBox::InsertBracketPair(wxString const& left, wxString const& right) {
 	// Wrap selected text or insert a bracket pair at the caret.
 	if (!line) return;

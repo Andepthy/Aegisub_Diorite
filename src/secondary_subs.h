@@ -67,10 +67,13 @@ public:
 	};
 
 private:
-	struct TextEdit {
+	struct EditOp {
+		enum Kind { Text, DeleteLine } kind = Text;
 		AssDialogue *line = nullptr;
 		std::string before;
 		std::string after;
+		int line_index = -1;
+		std::shared_ptr<AssDialogue> saved_line;
 	};
 
 	agi::Context *context;
@@ -88,8 +91,8 @@ private:
 	/// Secondary-only line selected in the grid, if any.
 	AssDialogue *focused_extra = nullptr;
 
-	std::vector<TextEdit> undo_stack;
-	std::vector<TextEdit> redo_stack;
+	std::vector<EditOp> undo_stack;
+	std::vector<EditOp> redo_stack;
 	std::size_t saved_undo_depth = 0;
 	AssDialogue *coalesce_line = nullptr;
 
@@ -100,6 +103,7 @@ private:
 	void OnMainCommit(int type);
 	void OnToleranceChanged(agi::OptionValue const& opt);
 	void RebuildAlignment();
+	void RenumberLines();
 	void UpdateModified() { modified = undo_stack.size() != saved_undo_depth; }
 	void NotifyRowsChanged() {
 		AnnounceRowsChanged();
@@ -141,6 +145,8 @@ public:
 
 	/// Replace the text of a secondary line and mark the file modified.
 	void SetLineText(AssDialogue *line, std::string const& text);
+	/// Delete a secondary line. The deletion is undoable.
+	void DeleteLine(AssDialogue *line);
 	/// Start a new undo step on the next text edit.
 	void BreakEditCoalescing() { coalesce_line = nullptr; }
 

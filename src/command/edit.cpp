@@ -2764,14 +2764,29 @@ struct edit_line_cut: public validate_sel_nonempty {
 	}
 };
 
-struct edit_line_delete final : public validate_sel_nonempty {
+struct edit_line_delete final : public Command {
 	CMD_NAME("edit/line/delete")
 	CMD_ICON(delete_button)
 	STR_MENU("De&lete Lines")
 	STR_DISP("Delete Lines")
 	STR_HELP("Delete currently selected lines")
+	CMD_TYPE(COMMAND_VALIDATE)
+
+	bool Validate(const agi::Context *c) override {
+		if (c->secondarySubs && c->secondarySubs->FocusedExtra())
+			return true;
+		return !c->selectionController->GetSelectedSet().empty();
+	}
 
 	void operator()(agi::Context *c) override {
+		if (c->secondarySubs) {
+			if (AssDialogue *extra = c->secondarySubs->FocusedExtra()) {
+				c->secondarySubs->DeleteLine(extra);
+				if (c->subsEditBox)
+					c->subsEditBox->FocusSecondaryEditor();
+				return;
+			}
+		}
 		delete_lines(c, _("delete lines"));
 	}
 };
@@ -2785,6 +2800,8 @@ struct edit_line_comment final : public Command {
 	CMD_TYPE(COMMAND_VALIDATE)
 
 	bool Validate(const agi::Context *c) override {
+		if (c->secondarySubs && c->secondarySubs->FocusedExtra())
+			return false;
 		return c->selectionController->GetActiveLine() != nullptr;
 	}
 
@@ -2819,6 +2836,8 @@ struct edit_line_comment_invert final : public Command {
 	CMD_TYPE(COMMAND_VALIDATE)
 
 	bool Validate(const agi::Context *c) override {
+		if (c->secondarySubs && c->secondarySubs->FocusedExtra())
+			return false;
 		return c->selectionController->GetActiveLine() != nullptr;
 	}
 
@@ -3548,7 +3567,14 @@ struct edit_redo final : public Command {
 	CMD_TYPE(COMMAND_VALIDATE | COMMAND_DYNAMIC_NAME)
 
 	static bool secondary_editor_active(const agi::Context *c) {
-		return c->subsEditBox && c->subsEditBox->SecondaryEditorHasFocus();
+		if (c->subsEditBox && c->subsEditBox->SecondaryEditorHasFocus())
+			return true;
+		if (!c->secondarySubs)
+			return false;
+		if (c->secondarySubs->FocusedExtra())
+			return true;
+		return c->secondarySubs->CanRedo()
+			&& c->selectionController->GetSelectedSet().empty();
 	}
 
 	wxString StrMenu(const agi::Context *c) const override {
@@ -3593,7 +3619,14 @@ struct edit_undo final : public Command {
 	CMD_TYPE(COMMAND_VALIDATE | COMMAND_DYNAMIC_NAME)
 
 	static bool secondary_editor_active(const agi::Context *c) {
-		return c->subsEditBox && c->subsEditBox->SecondaryEditorHasFocus();
+		if (c->subsEditBox && c->subsEditBox->SecondaryEditorHasFocus())
+			return true;
+		if (!c->secondarySubs)
+			return false;
+		if (c->secondarySubs->FocusedExtra())
+			return true;
+		return c->secondarySubs->CanUndo()
+			&& c->selectionController->GetSelectedSet().empty();
 	}
 
 	wxString StrMenu(const agi::Context *c) const override {
